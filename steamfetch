@@ -1,0 +1,302 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 albertescanes
+#
+# steamfetch — minimal SteamOS system info fetcher
+# Inspired by neofetch/fastfetch. POSIX sh, zero external dependencies:
+# only shell builtins are used; all system data is read from files.
+#
+# Logo: SteamOS ASCII art and color scheme taken from fastfetch (MIT),
+#   src/logo/ascii/s/steamos.txt; $1 = blue, $2 = white.
+#   Copyright (c) 2021-2023 Linus Dierheimer
+#   Copyright (c) 2022-2026 Carter Li
+#   See THIRD_PARTY_NOTICES.md for the full notice.
+#
+# Not affiliated with Valve Corporation. Steam, SteamOS and the Steam logo
+# are trademarks of Valve Corporation.
+
+# ---------------------------------------------------------------------------
+# Colors. Same ANSI codes fastfetch uses for the SteamOS logo:
+#   $1 = blue (34), $2 = white (37), bold (1) at the start of every line.
+# Disabled automatically when piped or when NO_COLOR is set.
+# ---------------------------------------------------------------------------
+BOLD=$(printf '\033[1m')
+B=$(printf '\033[34m')      # blue  (logo $1 and default logo color)
+W=$(printf '\033[37m')      # white (logo $2)
+K=$(printf '\033[1;34m')    # bold blue (info keys / title)
+R=$(printf '\033[0m')       # reset
+
+if [ -n "${NO_COLOR:-}" ] || [ ! -t 1 ]; then
+    BOLD='' B='' W='' K='' R=''
+fi
+
+# ---------------------------------------------------------------------------
+# Helpers (pure POSIX shell, no external commands)
+# ---------------------------------------------------------------------------
+
+# Replace every occurrence of $2 with $3 in $1.
+replace() {
+    _s=$1 _f=$2 _t=$3
+    _r=
+    while :; do
+        case $_s in
+            *"$_f"*) _r="${_r}${_s%%"$_f"*}${_t}"; _s=${_s#*"$_f"} ;;
+            *) _r="${_r}${_s}"; break ;;
+        esac
+    done
+    printf '%s' "$_r"
+}
+
+# Human-readable size from KiB.
+hsize() {
+    n=$1
+    if [ "$n" -ge $((1024 * 1024)) ]; then
+        printf '%s.%s GiB' "$((n / 1048576))" "$(((n % 1048576) * 10 / 1048576))"
+    elif [ "$n" -ge 1024 ]; then
+        printf '%s MiB' "$((n / 1024))"
+    else
+        printf '%s KiB' "$n"
+    fi
+}
+
+# Format one info row like fastfetch: bold blue key, then a default-colored
+# ": " separator (fastfetch's keyValueSeparator default) and the plain value.
+info_line() {
+    printf '%s%s%s: %s' "$K" "$1" "$R" "$2"
+}
+
+# ---------------------------------------------------------------------------
+# Gather info (read files directly; no dependencies)
+# ---------------------------------------------------------------------------
+user=${USER:-${LOGNAME:-}}
+
+# Kernel name (used as OS fallback and as the Kernel prefix)
+ostype=
+[ -r /proc/sys/kernel/ostype ] && read -r ostype < /proc/sys/kernel/ostype
+
+# OS: NAME + VERSION_ID from /etc/os-release
+os_name= os_version=
+if [ -r /etc/os-release ]; then
+    while IFS='=' read -r k v; do
+        case $k in
+            NAME) v=${v#\"}; v=${v%\"}; os_name=$v ;;
+            VERSION_ID) v=${v#\"}; v=${v%\"}; os_version=$v ;;
+            VERSION) [ -z "$os_version" ] && { v=${v#\"}; v=${v%\"}; os_version=$v; } ;;
+        esac
+    done < /etc/os-release
+fi
+os=${os_name:-${ostype:-unknown}}
+[ -n "$os_version" ] && os="$os $os_version"
+
+# Hostname (used only in the user@host title)
+host=
+[ -r /etc/hostname ] && read -r host < /etc/hostname
+[ -z "$host" ] && [ -r /proc/sys/kernel/hostname ] && read -r host < /proc/sys/kernel/hostname
+host=${host:-unknown}
+
+# Host model (fastfetch's Host = vendor + DMI product name/version)
+host_model=
+host_family=
+host_version=
+host_vendor=
+[ -r /sys/class/dmi/id/product_name ] && read -r host_model < /sys/class/dmi/id/product_name
+[ -r /sys/class/dmi/id/product_family ] && read -r host_family < /sys/class/dmi/id/product_family
+[ -r /sys/class/dmi/id/product_version ] && read -r host_version < /sys/class/dmi/id/product_version
+[ -r /sys/class/dmi/id/sys_vendor ] && read -r host_vendor < /sys/class/dmi/id/sys_vendor
+[ -z "$host_model" ] && host_model=$host_family
+if [ -n "$host_model" ]; then
+    host_model="${host_vendor:+$host_vendor }$host_model"
+else
+    host_model=${host_vendor:-unknown}
+fi
+[ -n "$host_version" ] && host_model="$host_model ($host_version)"
+
+# Kernel (read directly from proc; no external command)
+kernel=
+[ -r /proc/sys/kernel/osrelease ] && read -r kernel < /proc/sys/kernel/osrelease
+kernel="${ostype:+$ostype }${kernel:-unknown}"
+
+# Uptime (from /proc/uptime seconds)
+up=
+[ -r /proc/uptime ] && read -r up _ < /proc/uptime
+up=${up%%.*}
+up=${up:-0}
+d=$((up / 86400)); h=$(((up % 86400) / 3600)); m=$(((up % 3600) / 60))
+uptime=
+[ "$d" -gt 0 ] && uptime="${uptime}${d}d "
+[ "$h" -gt 0 ] && uptime="${uptime}${h}h "
+[ "$m" -gt 0 ] && uptime="${uptime}${m}m"
+[ -z "$uptime" ] && uptime="${up}s"
+
+# CPU: first model name (or ARM "Model"/"Hardware")
+cpu=
+while IFS= read -r line; do
+    case $line in
+        "model name"*|"Model"*|"Hardware"*)
+            cpu=${line#*: }
+            cpu=${cpu# }; cpu=${cpu% }
+            [ -n "$cpu" ] && break
+            ;;
+    esac
+done < /proc/cpuinfo 2>/dev/null
+cpu=${cpu:-unknown}
+
+# Memory: used / total
+total= avail=
+while IFS=' ' read -r k v _; do
+    case $k in
+        MemTotal:) total=$v ;;
+        MemAvailable:) avail=$v ;;
+    esac
+done < /proc/meminfo 2>/dev/null
+[ -z "$total" ] && total=0
+[ -z "$avail" ] && avail=0
+used=$((total - avail))
+[ "$used" -lt 0 ] && used=0
+mem="$(hsize "$used") / $(hsize "$total")"
+
+# GPU: best-effort from the DRM driver name
+gpu= driver=
+if [ -r /sys/class/drm/card0/device/uevent ]; then
+    while IFS='=' read -r k v; do
+        [ "$k" = DRIVER ] && driver=$v
+    done < /sys/class/drm/card0/device/uevent 2>/dev/null
+fi
+case $driver in
+    amdgpu) gpu='AMD Radeon Graphics' ;;
+    radeon) gpu='AMD Radeon Graphics' ;;
+    i915)   gpu='Intel Graphics' ;;
+    nouveau) gpu='NVIDIA (nouveau)' ;;
+    *) gpu=$driver ;;
+esac
+
+# Battery: first BAT* supply
+battery=
+for b in /sys/class/power_supply/BAT*; do
+    [ -r "$b/capacity" ] || continue
+    read -r cap < "$b/capacity" 2>/dev/null || continue
+    status=
+    [ -r "$b/status" ] && read -r status < "$b/status" 2>/dev/null
+    battery="${cap}%${status:+ ($status)}"
+    break
+done
+
+# Shell
+shell_path=${SHELL:-}
+if [ -z "$shell_path" ]; then
+    if [ -n "$user" ] && [ -r /etc/passwd ]; then
+        while IFS=: read -r name _ _ _ _ _ path _; do
+            [ "$name" = "$user" ] && { shell_path=$path; break; }
+        done < /etc/passwd 2>/dev/null
+    fi
+fi
+shell_name=${shell_path##*/}
+shell_name=${shell_name:-sh}
+
+# ---------------------------------------------------------------------------
+# Build info rows in display order (skip empty optional fields)
+# ---------------------------------------------------------------------------
+set --
+user_disp=${user:-unknown}
+host_title=${host%%.*}
+title="${K}${user_disp}${R}@${K}${host_title}${R}"
+
+# Dashed underline matching the title width (fastfetch's default separator).
+dashes=
+i=0
+sep_len=$(( ${#user_disp} + 1 + ${#host_title} ))
+while [ "$i" -lt "$sep_len" ]; do
+    dashes="${dashes}-"
+    i=$((i + 1))
+done
+
+set -- "$@" "$title"
+set -- "$@" "$dashes"
+set -- "$@" "$(info_line OS "$os")"
+set -- "$@" "$(info_line Host "$host_model")"
+set -- "$@" "$(info_line Kernel "$kernel")"
+set -- "$@" "$(info_line Uptime "$uptime")"
+set -- "$@" "$(info_line CPU "$cpu")"
+[ -n "$gpu" ] && set -- "$@" "$(info_line GPU "$gpu")"
+set -- "$@" "$(info_line Memory "$mem")"
+[ -n "$battery" ] && set -- "$@" "$(info_line Battery "$battery")"
+set -- "$@" "$(info_line Shell "$shell_name")"
+
+# ---------------------------------------------------------------------------
+# Logo (exact SteamOS art from fastfetch; $1/$2 are color markers)
+# ---------------------------------------------------------------------------
+LOGO_W=35
+PAD_RIGHT=4   # fastfetch's default logo.padding.right
+# Exact SteamOS art from fastfetch (src/logo/ascii/s/steamos.txt).
+# $1/$2 are color markers; escaped so the shell keeps them literal.
+LOGO="\$1              .,,,,.
+        .,'onNMMMMMNNnn',.
+     .'oNMANKMMMMMMMMMMMNNn'.
+   .'ANMMMMMMMXKNNWWWPFFWNNMNn.
+  ;NNMMMMMMMMMMNWW'' ,.., 'WMMM,
+ ;NMMMMV+##+VNWWW' .+;'':+, 'WMW,
+,VNNWP+\$2######\$1+WW,  \$2+:    \$1:+, +MMM,
+'\$2+#############,   +.    ,+' \$1+NMMM
+\$2  '*#########*'     '*,,*' \$1.+NMMMM.
+\$2     \`'*###*'          ,.,;###\$1+WNM,
+\$2         .,;;,      .;##########\$1+W
+\$2,',.         ';  ,+##############'
+ '###+. :,. .,; ,###############'
+  '####.. \`'' .,###############'
+    '#####+++################'
+      '*##################*'
+         ''*##########*''
+              ''''''"
+
+# ---------------------------------------------------------------------------
+# Print logo and info side by side
+# ---------------------------------------------------------------------------
+CARRY=$B
+NL='
+'
+rest=$LOGO
+while [ -n "$rest" ]; do
+    case $rest in
+        *"$NL"*)
+            raw=${rest%%"$NL"*}
+            rest=${rest#*"$NL"}
+            ;;
+        *)
+            raw=$rest
+            rest=
+            ;;
+    esac
+
+    # visible width = line without the $1/$2 markers
+    vis=$(replace "$raw" '$1' '')
+    vis=$(replace "$vis" '$2' '')
+    pad=$((LOGO_W + PAD_RIGHT - ${#vis}))
+    [ "$pad" -lt 0 ] && pad=0
+
+    # Render the line with fastfetch semantics: bold at the start of every
+    # line, then the carried color, and $1/$2 switch color and persist into
+    # the following characters and lines.
+    line="${BOLD}${CARRY}"
+    s=$raw
+    while [ -n "$s" ]; do
+        case "$s" in
+            '$1'*) CARRY=$B; line="${line}${CARRY}"; s=${s#??} ;;
+            '$2'*) CARRY=$W; line="${line}${CARRY}"; s=${s#??} ;;
+            *)
+                line="${line}${s%"${s#?}"}"
+                s=${s#?}
+                ;;
+        esac
+    done
+    line="${line}${R}"
+
+    # next info row (if any remain)
+    if [ "$#" -gt 0 ]; then
+        info=$1
+        shift
+        printf '%s%s%s\n' "$line" "$(printf '%*s' "$pad" '')" "$info"
+    else
+        printf '%s\n' "$line"
+    fi
+done
